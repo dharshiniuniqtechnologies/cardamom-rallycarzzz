@@ -1,0 +1,37 @@
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins-dependencies
+.pub/
+build/
+*.iml
+*.lock
+*.log
+*.dill
+
+# Android – ignore build outputs and the huge OpenCV SDK
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/app/build/
+android/OpenCV-android-sdk/
+android/opencv.zip
+android/*.iml
+
+# iOS
+ios/Flutter/ephemeral/
+ios/Pods/
+ios/Podfile.lock
+
+# Windows / Linux / macOS (ignore generated ephemeral folders)
+windows/flutter/ephemeral/
+linux/flutter/ephemeral/
+macos/Flutter/ephemeral/
+
+# IDE
+.idea/
+.vscode/
+
+# Miscellaneous (your test files and structure listing)
+structure.txt
+test_image*.dart
+test_stride.dart
