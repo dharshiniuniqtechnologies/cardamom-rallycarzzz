@@ -8,6 +8,7 @@ import '../services/native_bridge.dart';
 import '../services/database_service.dart';
 import '../services/yolo_service.dart';
 import 'result_screen.dart';
+import 'review_screen.dart';
 
 class ProcessingScreen extends StatefulWidget {
   final String imagePath;
@@ -121,32 +122,57 @@ class _ProcessingScreenState extends State<ProcessingScreen>
             '❌ No cardamom pods detected!\n\nMake sure pods are visible and well-lit.');
       }
 
+      // ── Stage 2.5: Show Review Screen to user ──────────────────────────────
+      // User can adjust the coin circle and select coin type
+      if (!mounted) return;
+      final reviewResult = await Navigator.of(context).push<ReviewResult>(
+        MaterialPageRoute(
+          builder: (_) => ReviewScreen(
+            imagePath:   safeImagePath,
+            detections:  detections,
+            imageWidth:  w,
+            imageHeight: h,
+          ),
+        ),
+      );
+
+      // User cancelled the review screen
+      if (reviewResult == null) {
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+
+      final adjustedDetections = reviewResult.adjustedDetections;
+      final confirmedCoinDiameter = reviewResult.coinDiameterMm;
+
       // ── Stage 3: Build combined label mask ─────────────────────────────────
       _advanceTo(3);
-      // Note: decodedImage, w, h, rgbaPixels already loaded in Stage 1
+      // Use adjusted detections from review screen
+      final adjustedCoins = adjustedDetections.where((d) => d.classId == 1).toList();
+      final adjustedPods  = adjustedDetections.where((d) => d.classId == 0).toList();
 
-      // Label mask: 0 = background, 1..N = object index (same as classIds list)
+      // Label mask: 0 = background, 1..N = object index
       final Uint8List labelMask = Uint8List(w * h);
       final List<int> classIds  = [0]; // index 0 = background
 
-      // Add coin first (always index 1)
-      classIds.add(1); // Coin class
-      final Uint8List coinMask = coins[0].mask;
+      // Coin always at label index 1
+      classIds.add(1);
+      final Uint8List coinMask = adjustedCoins[0].mask;
       for (int p = 0; p < w * h; p++) {
         if (coinMask[p] == 255) labelMask[p] = 1;
       }
 
-      // Then add each pod
-      for (int i = 0; i < pods.length; i++) {
-        classIds.add(0); // Cardamom class
-        final Uint8List podMask = pods[i].mask;
-        final int labelIdx = i + 2; // offset by 2 (bg=0, coin=1)
+      // Pods start at label index 2+
+      for (int i = 0; i < adjustedPods.length; i++) {
+        classIds.add(0);
+        final Uint8List podMask = adjustedPods[i].mask;
+        final int labelIdx = i + 2;
         for (int p = 0; p < w * h; p++) {
           if (podMask[p] == 255) labelMask[p] = labelIdx;
         }
       }
 
-      final int numDetections = coins.length + pods.length;
+      final int numDetections = adjustedCoins.length + adjustedPods.length;
 
       // ── Stage 4: OpenCV measurement from YOLO masks ─────────────────────────
       _advanceTo(4);
@@ -158,7 +184,7 @@ class _ProcessingScreenState extends State<ProcessingScreen>
         rgbaPixels: rgbaPixels,
         imageWidth: w,
         imageHeight: h,
-        coinDiameterMm: widget.coinDiameterMm,
+        coinDiameterMm: confirmedCoinDiameter, // ← from user review!
         outPath: outPath,
       );
 

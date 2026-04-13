@@ -585,73 +585,142 @@ measureFromDetections(const uint8_t *rgba, int width, int height,
       scaleMmPerPx = 100.0 / width;
     }
 
-    std::vector<double> feretDiameters;
-    std::vector<double> widthsMm;
-    std::vector<double> heightsMm;
+    std::vector<double> lengthsMm;  // principal axis extent
+    std::vector<double> widthsMm;   // inscribed circle diameter
 
-    // Second pass: measure cardamoms
+    // ─────────────────────────────────────────────────────────────────────────
+    // Second pass: measure cardamom pods
+    //   WIDTH  → Distance Transform inscribed circle (2 × maxDist)
+    //   LENGTH → Principal axis from image moments (contour projection)
+    // ─────────────────────────────────────────────────────────────────────────
     for (int i = 1; i <= numDetections; i++) {
-      if (classIds[i] == 0) { // 0 = Cardamom
-        cv::Mat singleMask = (labels == i);
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(singleMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-        
-        if (contours.empty()) continue;
+      if (classIds[i] != 0) continue; // 0 = Cardamom
 
-        auto largest = std::max_element(contours.begin(), contours.end(),
-            [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b){
-              return cv::contourArea(a) < cv::contourArea(b);
-            });
+      cv::Mat singleMask = (labels == i);
 
-        if (largest->size() < 5) continue;
+      // ── Step 1: Morphological cleaning ───────────────────────────────────────
+      cv::Mat cleanMask;
+      cv::morphologyEx(singleMask, cleanMask, cv::MORPH_CLOSE,
+                       cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5,5)));
+      cv::morphologyEx(cleanMask, cleanMask, cv::MORPH_OPEN,
+                       cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3,3)));
 
-        cv::RotatedRect ell = cv::fitEllipse(*largest);
-        double ellMinorPx = std::min(ell.size.width, ell.size.height);
-        double ellMajorPx = std::max(ell.size.width, ell.size.height);
-        
-        double wMm = ellMinorPx * scaleMmPerPx;
-        double hMm = ellMajorPx * scaleMmPerPx;
-        
-        feretDiameters.push_back(hMm);
-        widthsMm.push_back(wMm);
-        heightsMm.push_back(hMm);
+      // ── Step 2: Largest contour ───────────────────────────────────────────────
+      std::vector<std::vector<cv::Point>> contours;
+      cv::findContours(cleanMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+      if (contours.empty()) continue;
+      auto it = std::max_element(contours.begin(), contours.end(),
+          [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b){
+            return cv::contourArea(a) < cv::contourArea(b);
+          });
+      if (it->size() < 3 || cv::contourArea(*it) < 50) continue;
 
-        cv::ellipse(canvas, ell, cv::Scalar(0, 255, 0), 2);
-        
-        // Grading logic: based on width
-        char grade = 'D';
-        if (wMm >= 7.5) grade = 'A';
-        else if (wMm >= 6.5) grade = 'B';
-        else if (wMm >= 5.5) grade = 'C';
+      // ── Step 3: Filled contour mask → Distance Transform → WIDTH ─────────────
+      cv::Mat filledMask = cv::Mat::zeros(cleanMask.size(), CV_8UC1);
+      cv::drawContours(filledMask, contours, (int)(it - contours.begin()),
+                       cv::Scalar(255), cv::FILLED);
 
-        char labelTxt[64];
-        snprintf(labelTxt, sizeof(labelTxt), "[%c] W:%.1f", grade, wMm);
-        cv::putText(canvas, labelTxt, cv::Point(ell.center.x - 30, ell.center.y + ellMajorPx*0.5 + 15),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 0, 255), 2);
+      cv::Mat dist;
+      cv::distanceTransform(filledMask, dist, cv::DIST_L2, 5);
+
+      double maxDist;
+      cv::Point maxLoc;
+      cv::minMaxLoc(dist, nullptr, &maxDist, nullptr, &maxLoc);
+
+      double widthMm = 2.0 * maxDist * scaleMmPerPx;  // true inscribed diameter
+
+      // ── Step 4: Image Moments → Principal Axis → LENGTH ──────────────────────
+      cv::Moments mom = cv::moments(filledMask);
+      // Orientation angle of the major axis (in radians)
+      double theta = 0.5 * std::atan2(2.0 * mom.mu11,
+                                      mom.mu20 - mom.mu02);
+      // Unit vector along principal (long) axis
+      double cosT = std::cos(theta);
+      double sinT = std::sin(theta);
+
+      // Project every contour point onto the principal axis → find extent
+      double projMin = 1e9, projMax = -1e9;
+      cv::Point2f projMinPt, projMaxPt;
+      for (const auto& pt : *it) {
+        double proj = pt.x * cosT + pt.y * sinT;
+        if (proj < projMin) { projMin = proj; projMinPt = pt; }
+        if (proj > projMax) { projMax = proj; projMaxPt = pt; }
       }
+      double lengthPx = projMax - projMin;
+      double lengthMm = lengthPx * scaleMmPerPx;
+
+      // Ensure width <= length
+      if (widthMm > lengthMm) std::swap(widthMm, lengthMm);
+
+      lengthsMm.push_back(lengthMm);
+      widthsMm.push_back(widthMm);
+
+      LOGI("Pod %d: inscribed_r=%.1fpx → W=%.2fmm | axis_len=%.1fpx → L=%.2fmm",
+           i, maxDist, widthMm, lengthPx, lengthMm);
+
+      // ── Step 5: Grading based on inscribed-circle width ──────────────────────
+      char grade = 'D';
+      if (widthMm >= 8.0) grade = 'A';
+      else if (widthMm >= 7.0) grade = 'B';
+      else if (widthMm >= 6.0) grade = 'C';
+
+      // ── Step 6: Annotate canvas ───────────────────────────────────────────────
+
+      // Draw magenta inscribed circle
+      cv::circle(canvas, maxLoc, (int)maxDist, cv::Scalar(255, 0, 255), 2);
+      cv::circle(canvas, maxLoc, 3,            cv::Scalar(255, 0, 255), -1);
+
+      // Draw width diameter line — perpendicular to principal axis, through inscribed center
+      cv::Point2f perpDir(-(float)sinT, (float)cosT);
+      cv::Point2f wP1 = cv::Point2f(maxLoc) - perpDir * (float)maxDist;
+      cv::Point2f wP2 = cv::Point2f(maxLoc) + perpDir * (float)maxDist;
+      cv::line(canvas, wP1, wP2, cv::Scalar(255, 0, 255), 2);
+
+      // Draw small red text with Grade and Width
+      char labelTxt[64];
+      snprintf(labelTxt, sizeof(labelTxt), "[%c] W:%.1f", grade, widthMm);
+      cv::Point2f centroid((float)(mom.m10 / mom.m00), (float)(mom.m01 / mom.m00));
+      
+      // Center the text roughly on the pod
+      int bl = 0;
+      cv::Size ts = cv::getTextSize(labelTxt, cv::FONT_HERSHEY_SIMPLEX, 0.4, 1, &bl);
+      cv::Point labelPos((int)centroid.x - ts.width / 2, (int)centroid.y + ts.height / 2);
+      
+      // Small dark translucent background for readability
+      cv::rectangle(canvas,
+                    cv::Point(labelPos.x - 2, labelPos.y - ts.height - 2),
+                    cv::Point(labelPos.x + ts.width + 2, labelPos.y + bl + 2),
+                    cv::Scalar(0, 0, 0), -1);
+                    
+      // Red text as requested
+      cv::putText(canvas, labelTxt, labelPos,
+                  cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 0, 255), 1);
     }
+
 
     if (outPath != nullptr && outPath[0] != '\0') {
       double medianW = computeMedian(widthsMm);
-      double medianL = computeMedian(heightsMm);
       char summaryTxt[160];
       snprintf(summaryTxt, sizeof(summaryTxt),
-               "YOLO: %d pods | Med W:%.1f L:%.1f",
-               (int)feretDiameters.size(), medianW, medianL);
-      cv::rectangle(canvas, cv::Point(0, 0), cv::Point(width, 40), cv::Scalar(0, 0, 0), -1);
-      cv::putText(canvas, summaryTxt, cv::Point(10, 28),
-                  cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(0, 255, 255), 2);
+               "YOLO: %d pods | Med W:%.1f mm",
+               (int)widthsMm.size(), medianW);
+      cv::rectangle(canvas, cv::Point(0, 0), cv::Point(width, 42), cv::Scalar(0,0,0), -1);
+      cv::putText(canvas, summaryTxt, cv::Point(8, 28),
+                  cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 255, 255), 2);
       cv::imwrite(outPath, canvas);
     }
 
-    double medianDiam = computeMedian(feretDiameters);
-    double sum = 0, maxD = feretDiameters.empty() ? 0 : feretDiameters[0], minD = feretDiameters.empty() ? 0 : feretDiameters[0];
-    for (double d : feretDiameters) {
-      sum += d;
-      if (d > maxD) maxD = d;
-      if (d < minD) minD = d;
+    // Statistics on width (inscribed circle diameter)
+    double medianW = computeMedian(widthsMm);
+    double medianL = computeMedian(lengthsMm);
+    double sumW = 0, maxW = widthsMm.empty() ? 0 : widthsMm[0],
+                      minW = widthsMm.empty() ? 0 : widthsMm[0];
+    for (double d : widthsMm) {
+      sumW += d;
+      if (d > maxW) maxW = d;
+      if (d < minW) minW = d;
     }
-    double mean = feretDiameters.empty() ? 0 : sum / feretDiameters.size();
+    double meanW = widthsMm.empty() ? 0 : sumW / widthsMm.size();
 
     auto joinDoubles = [](const std::vector<double> &v) -> std::string {
       std::string s;
@@ -667,13 +736,15 @@ measureFromDetections(const uint8_t *rgba, int width, int height,
     char buf[512];
     snprintf(buf, sizeof(buf),
              "coin_radius_px=%.2f;scale_mm_per_px=%.5f;count=%d;"
-             "mean=%.2f;max=%.2f;min=%.2f;median=%.2f;",
-             coinRadiusPx, scaleMmPerPx, (int)feretDiameters.size(),
-             mean, maxD, minD, medianDiam);
+             "mean=%.2f;max=%.2f;min=%.2f;median=%.2f;median_length=%.2f;",
+             coinRadiusPx, scaleMmPerPx, (int)widthsMm.size(),
+             meanW, maxW, minW, medianW, medianL);
 
-    result = std::string(buf) + "diameters=" + joinDoubles(feretDiameters) +
-             ";" + "widths=" + joinDoubles(widthsMm) + ";" +
-             "heights=" + joinDoubles(heightsMm);
+    result = std::string(buf)
+           + "diameters="  + joinDoubles(widthsMm)   + ";"
+           + "widths="     + joinDoubles(widthsMm)   + ";"
+           + "heights="    + joinDoubles(lengthsMm);
+
 
     return result.c_str();
   } catch (const std::exception &e) {

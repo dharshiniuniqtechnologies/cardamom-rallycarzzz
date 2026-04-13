@@ -1,4 +1,5 @@
 import 'dart:io';
+
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
@@ -28,241 +29,192 @@ class YoloService {
         options: options,
       );
       debugPrint("✅ YOLOv8-seg model loaded!");
-      _printTensorInfo();
+      for (int i = 0; i < _interpreter!.getOutputTensors().length; i++) {
+        debugPrint("  [$i] shape=${_interpreter!.getOutputTensors()[i].shape}");
+      }
     } catch (e) {
-      debugPrint("❌ Error loading YOLO model: $e");
+      debugPrint("❌ YOLO load error: $e");
       rethrow;
     }
   }
 
-  void _printTensorInfo() {
-    if (_interpreter == null) return;
-    final inputs = _interpreter!.getInputTensors();
-    final outputs = _interpreter!.getOutputTensors();
-    debugPrint("📐 YOLO Inputs (${inputs.length}):");
-    for (int i = 0; i < inputs.length; i++) {
-      debugPrint("  [$i] ${inputs[i].name} shape=${inputs[i].shape} type=${inputs[i].type}");
-    }
-    debugPrint("📐 YOLO Outputs (${outputs.length}):");
-    for (int i = 0; i < outputs.length; i++) {
-      debugPrint("  [$i] ${outputs[i].name} shape=${outputs[i].shape} type=${outputs[i].type}");
-    }
-  }
-
-  /// Main detection function
   Future<List<YoloDetection>> detect(String imagePath) async {
     if (!isLoaded) await loadModel();
-    if (_interpreter == null) {
-      debugPrint("❌ Interpreter null, returning empty");
-      return [];
-    }
+    if (_interpreter == null) return [];
 
-    // ── 1. Preprocess ──────────────────────────────────────────────────────────
+    // ── 1. Load & letterbox image ──────────────────────────────────────────────
     final bytes = await File(imagePath).readAsBytes();
     final image = img.decodeImage(bytes);
-    if (image == null) {
-      debugPrint("❌ Failed to decode image");
-      return [];
-    }
+    if (image == null) return [];
 
-    final origW = image.width;
-    final origH = image.height;
-    debugPrint("🖼️ Original image: ${origW}x${origH}");
+    final int origW = image.width;
+    final int origH = image.height;
+    debugPrint("🖼️ Image: ${origW}x${origH}");
 
-    // Letterbox resize (keep aspect ratio, pad with gray 114)
-    double scale = min(_inputSize / origW, _inputSize / origH);
-    int newW = (origW * scale).round();
-    int newH = (origH * scale).round();
+    // Compute letterbox scale
+    final double scale = min(_inputSize / origW, _inputSize / origH);
+    final int newW = (origW * scale).round();
+    final int newH = (origH * scale).round();
+
+    // Resize and embed in gray-padded 640×640 canvas
     final resized = img.copyResize(image, width: newW, height: newH,
         interpolation: img.Interpolation.linear);
-
-    final padded = img.Image(width: _inputSize, height: _inputSize, numChannels: 3);
+    final padded = img.Image(
+        width: _inputSize, height: _inputSize, numChannels: 3);
     img.fill(padded, color: img.ColorRgb8(114, 114, 114));
     img.compositeImage(padded, resized, dstX: 0, dstY: 0);
 
-    // Input shape expected by YOLO: [1, 640, 640, 3] NHWC float32 0..1
-    // Build as flat Float32List for efficiency
-    final inputFlat = Float32List(_inputSize * _inputSize * 3);
-    int idx = 0;
-    for (int y = 0; y < _inputSize; y++) {
-      for (int x = 0; x < _inputSize; x++) {
-        final p = padded.getPixel(x, y);
-        inputFlat[idx++] = p.r.toDouble() / 255.0;
-        inputFlat[idx++] = p.g.toDouble() / 255.0;
-        inputFlat[idx++] = p.b.toDouble() / 255.0;
-      }
-    }
-    // Reshape to [1, 640, 640, 3]
-    final input = inputFlat.reshape([1, _inputSize, _inputSize, 3]);
+    // ── 2. Build Float32 input buffer efficiently in a separate isolate ────────
+    final inputBuffer = await compute(_buildInputBuffer, padded);
+    debugPrint("✅ Input buffer: ${inputBuffer.length} floats");
 
-    // ── 2. Find output tensors ─────────────────────────────────────────────────
+    // ── 3. Prepare output buffers ──────────────────────────────────────────────
     final outputTensors = _interpreter!.getOutputTensors();
-    debugPrint("🔍 Output tensor count: ${outputTensors.length}");
+    int detectIdx = -1, protoIdx = -1;
+    List<int> detectShape = [], protoShape = [];
     for (int i = 0; i < outputTensors.length; i++) {
-      debugPrint("  [$i] shape=${outputTensors[i].shape}");
-    }
-
-    int detectIdx = -1;
-    int protoIdx = -1;
-    List<int> detectShape = [];
-    List<int> protoShape = [];
-
-    for (int i = 0; i < outputTensors.length; i++) {
-      final s = outputTensors[i].shape;
-      if (s.length == 3) {
-        detectIdx = i;
-        detectShape = s;
-      } else if (s.length == 4) {
-        protoIdx = i;
-        protoShape = s;
+      if (outputTensors[i].shape.length == 3) {
+        detectIdx = i; detectShape = outputTensors[i].shape;
+      } else if (outputTensors[i].shape.length == 4) {
+        protoIdx = i; protoShape = outputTensors[i].shape;
       }
     }
-
     if (detectIdx == -1 || protoIdx == -1) {
-      debugPrint("❌ Could not find both output tensors. detectIdx=$detectIdx protoIdx=$protoIdx");
-      return [];
+      debugPrint("❌ Cannot find output tensors!"); return [];
     }
 
-    debugPrint("✅ detectTensor[$detectIdx] shape=$detectShape");
-    debugPrint("✅ protoTensor[$protoIdx] shape=$protoShape");
-
-    // ── 3. Allocate output buffers ─────────────────────────────────────────────
-    // outputDetect shape: [1, channels, anchors]  e.g. [1, 38, 8400]
-    final int batchD  = detectShape[0];
-    final int chanD   = detectShape[1]; // 4+numClass+numMasks = 4+2+32=38
-    final int anchors = detectShape[2];
-
-    // Use flat Float32List for speed
-    final rawDetect = Float32List(batchD * chanD * anchors);
-    final rawProto  = Float32List(
-        protoShape[0] * protoShape[1] * protoShape[2] * protoShape[3]);
-
-    // tflite_flutter 0.11 accepts typed arrays
-    final outputs = {detectIdx: rawDetect, protoIdx: rawProto};
+    final int detectSize = detectShape[0] * detectShape[1] * detectShape[2];
+    final int protoSize  = protoShape[0] * protoShape[1] * protoShape[2] * protoShape[3];
+    final rawDetect = Float32List(detectSize);
+    final rawProto  = Float32List(protoSize);
 
     // ── 4. Run inference ───────────────────────────────────────────────────────
+    final Map<int, Object> outputs = {
+      detectIdx: rawDetect.buffer,
+      protoIdx:  rawProto.buffer,
+    };
     final t0 = DateTime.now();
-    _interpreter!.runForMultipleInputs([input], outputs);
-    final ms = DateTime.now().difference(t0).inMilliseconds;
-    debugPrint("⚡ Inference: ${ms}ms");
+    _interpreter!.runForMultipleInputs([inputBuffer.buffer], outputs);
+    debugPrint("⚡ Inference: ${DateTime.now().difference(t0).inMilliseconds}ms");
 
     // ── 5. Parse detections ────────────────────────────────────────────────────
-    // rawDetect is flat [1, chanD, anchors] → index = batch*chanD*anchors + ch*anchors + a
-    List<DetectionCandidate> candidates = [];
-    int maxScoreAnchors = 0;
-    double overallMax = 0;
+    // Output shape: [1, 38, 8400]
+    // Channels: [cx, cy, w, h, cls0, cls1, mask0..31]
+    // IMPORTANT: coords are NORMALIZED (0..1). Multiply by _inputSize!
+    final int anchors = detectShape[2]; // 8400
+    double topScore = 0;
+    final List<DetectionCandidate> candidates = [];
 
     for (int a = 0; a < anchors; a++) {
-      double maxClassScore = 0.0;
-      int bestClassId = -1;
+      double bestScore = 0;
+      int bestClass = -1;
       for (int c = 0; c < _numClasses; c++) {
-        final score = rawDetect[0 * chanD * anchors + (4 + c) * anchors + a];
-        if (score > maxClassScore) {
-          maxClassScore = score;
-          bestClassId = c;
-        }
+        final double s = rawDetect[(4 + c) * anchors + a];
+        if (s > bestScore) { bestScore = s; bestClass = c; }
       }
-      if (maxClassScore > overallMax) {
-        overallMax = maxClassScore;
-        maxScoreAnchors++;
-      }
-      if (maxClassScore < 0.25) continue; // confidence threshold
+      if (bestScore > topScore) topScore = bestScore;
+      if (bestScore < 0.25) continue;
 
-      final cx = rawDetect[0 * chanD * anchors + 0 * anchors + a];
-      final cy = rawDetect[0 * chanD * anchors + 1 * anchors + a];
-      final bw = rawDetect[0 * chanD * anchors + 2 * anchors + a];
-      final bh = rawDetect[0 * chanD * anchors + 3 * anchors + a];
+      // Raw coords are NORMALIZED to [0..1] → convert to 640-pixel space
+      final double cx = rawDetect[0 * anchors + a] * _inputSize;
+      final double cy = rawDetect[1 * anchors + a] * _inputSize;
+      final double bw = rawDetect[2 * anchors + a] * _inputSize;
+      final double bh = rawDetect[3 * anchors + a] * _inputSize;
 
       final maskCoeffs = List<double>.generate(
           _numMasks,
-          (m) => rawDetect[0 * chanD * anchors + (4 + _numClasses + m) * anchors + a]);
+          (m) => rawDetect[(4 + _numClasses + m) * anchors + a]);
 
       candidates.add(DetectionCandidate(
-        classId: bestClassId,
-        score: maxClassScore,
-        box: Rect.fromLTRB(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2),
+        classId: bestClass,
+        score: bestScore,
+        box: Rect.fromLTRB(
+            cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2),
         maskCoeffs: maskCoeffs,
       ));
     }
+    debugPrint("🔎 Candidates: ${candidates.length}  topScore=$topScore");
 
-    debugPrint("🔎 Raw candidates (before NMS): ${candidates.length}, overallMax=$overallMax");
-
-    // ── 6. NMS ─────────────────────────────────────────────────────────────────
+    // ── 6. NMS per class ───────────────────────────────────────────────────────
     final nmsResult = _nms(candidates, 0.45);
     debugPrint("✅ After NMS: ${nmsResult.length} detections");
-    for (var d in nmsResult) {
-      debugPrint("  class=${d.classId == 0 ? 'Cardamom' : 'Coin'} conf=${d.score.toStringAsFixed(3)} box=${d.box}");
+    for (final d in nmsResult) {
+      debugPrint("  ${d.classId == 0 ? 'Cardamom🌿' : 'Coin🪙'}"
+          " conf=${d.score.toStringAsFixed(3)}"
+          " box=[${d.box.left.toStringAsFixed(0)},${d.box.top.toStringAsFixed(0)}"
+          " → ${d.box.right.toStringAsFixed(0)},${d.box.bottom.toStringAsFixed(0)}]");
     }
 
-    // ── 7. Decode masks ────────────────────────────────────────────────────────
-    // protoShape: [1, pH, pW, pC] (NHWC) OR [1, pC, pH, pW] (NCHW)
-    final bool isNCHW = protoShape[1] == _numMasks;
-    final int pH = isNCHW ? protoShape[2] : protoShape[1];
-    final int pW = isNCHW ? protoShape[3] : protoShape[2];
-    final int pC = _numMasks;
-    debugPrint("🎭 ProtoMask: pH=$pH pW=$pW pC=$pC isNCHW=$isNCHW");
+    // ── 7. Decode segmentation masks ──────────────────────────────────────────
+    // protoShape: [1, pH, pW, pC] = [1, 160, 160, 32]
+    final int pH = protoShape[1]; // 160
+    final int pW = protoShape[2]; // 160
+    final int pC = protoShape[3]; // 32
 
-    List<YoloDetection> finalDetections = [];
+    final List<YoloDetection> finalDetections = [];
 
     for (final det in nmsResult) {
-      // Map box from 640-space to proto-space
-      final double scaleX = pW / _inputSize;
-      final double scaleY = pH / _inputSize;
+      // Map det box (640-space) → original image space (for mask bounds)
+      final int imgX1 = (det.box.left   / scale).round().clamp(0, origW - 1).toInt();
+      final int imgY1 = (det.box.top    / scale).round().clamp(0, origH - 1).toInt();
+      final int imgX2 = (det.box.right  / scale).round().clamp(0, origW - 1).toInt();
+      final int imgY2 = (det.box.bottom / scale).round().clamp(0, origH - 1).toInt();
 
-      final int mX1 = (det.box.left   * scaleX).floor().clamp(0, pW - 1).toInt();
-      final int mY1 = (det.box.top    * scaleY).floor().clamp(0, pH - 1).toInt();
-      final int mX2 = (det.box.right  * scaleX).ceil().clamp(0, pW - 1).toInt();
-      final int mY2 = (det.box.bottom * scaleY).ceil().clamp(0, pH - 1).toInt();
+      // Proto scale factors (original px → proto px)
+      final double protoScaleX = (pW / _inputSize) * scale;  // origPx → protoPx
+      final double protoScaleY = (pH / _inputSize) * scale;
 
-      // Full-resolution mask (same size as original image)
-      final Uint8List finalMask = Uint8List(origW * origH);
+      final Uint8List mask = Uint8List(origW * origH);
 
-      for (int py = mY1; py <= mY2; py++) {
-        for (int px = mX1; px <= mX2; px++) {
+      // Reverse-map: for every original image pixel in the bounding box,
+      // find its corresponding proto pixel and apply sigmoid threshold
+      for (int oy = imgY1; oy <= imgY2; oy++) {
+        for (int ox = imgX1; ox <= imgX2; ox++) {
+          // Map original pixel → proto pixel
+          final int ppx = (ox * protoScaleX).round().clamp(0, pW - 1).toInt();
+          final int ppy = (oy * protoScaleY).round().clamp(0, pH - 1).toInt();
+
+          final int base = ppy * pW * pC + ppx * pC;
           double protoSum = 0.0;
           for (int c = 0; c < pC; c++) {
-            final int flatIdx = isNCHW
-                ? (c * pH * pW + py * pW + px)
-                : (py * pW * pC + px * pC + c);
-            protoSum += rawProto[flatIdx] * det.maskCoeffs[c];
+            protoSum += rawProto[base + c] * det.maskCoeffs[c];
           }
-          final double sigmoid = 1.0 / (1.0 + exp(-protoSum));
-          if (sigmoid > 0.5) {
-            // Scale proto-pixel back to original image space
-            final double imgX = px / scaleX / scale;
-            final double imgY = py / scaleY / scale;
-            final int ox = imgX.round().clamp(0, origW - 1).toInt();
-            final int oy = imgY.round().clamp(0, origH - 1).toInt();
-            finalMask[oy * origW + ox] = 255;
+          if (1.0 / (1.0 + exp(-protoSum)) > 0.5) {
+            mask[oy * origW + ox] = 255;
           }
         }
       }
 
-      // Upscale box coords back to original image
+      final int maskCount = mask.where((v) => v == 255).length;
+      debugPrint("  ${det.classId == 0 ? 'Pod' : 'Coin'} "
+          "bbox=[${imgX1},${imgY1}→${imgX2},${imgY2}] "
+          "maskPixels=$maskCount");
+
+      // Scale bbox to original image space
       final origBox = Rect.fromLTRB(
-        (det.box.left   / scale).clamp(0, origW.toDouble()),
-        (det.box.top    / scale).clamp(0, origH.toDouble()),
-        (det.box.right  / scale).clamp(0, origW.toDouble()),
-        (det.box.bottom / scale).clamp(0, origH.toDouble()),
+        imgX1.toDouble(), imgY1.toDouble(),
+        imgX2.toDouble(), imgY2.toDouble(),
       );
 
       finalDetections.add(YoloDetection(
-        classId:   det.classId,
-        className: det.classId == 0 ? "Cardamom" : "Coin",
+        classId:    det.classId,
+        className:  det.classId == 0 ? "Cardamom" : "Coin",
         confidence: det.score,
-        bbox:      origBox,
-        mask:      finalMask,
+        bbox:       origBox,
+        mask:       mask,
       ));
     }
 
-    debugPrint("🎉 Final detections: ${finalDetections.length} "
-        "(${finalDetections.where((d) => d.classId == 1).length} coins, "
-        "${finalDetections.where((d) => d.classId == 0).length} pods)");
+    debugPrint("🎉 Final: "
+        "${finalDetections.where((d) => d.classId == 1).length} coins, "
+        "${finalDetections.where((d) => d.classId == 0).length} pods");
     return finalDetections;
   }
 
-  // ── NMS ─────────────────────────────────────────────────────────────────────
-  List<DetectionCandidate> _nms(List<DetectionCandidate> candidates, double iouThreshold) {
+  // ── Helpers ──────────────────────────────────────────────────────────────────
+
+  List<DetectionCandidate> _nms(
+      List<DetectionCandidate> candidates, double iouThreshold) {
     candidates.sort((a, b) => b.score.compareTo(a.score));
     final List<DetectionCandidate> selected = [];
     for (final c in candidates) {
@@ -279,13 +231,29 @@ class YoloService {
   }
 
   double _iou(Rect a, Rect b) {
-    final ix1 = max(a.left,   b.left);
-    final iy1 = max(a.top,    b.top);
-    final ix2 = min(a.right,  b.right);
-    final iy2 = min(a.bottom, b.bottom);
-    final inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1);
+    final double ix1 = max(a.left,   b.left);
+    final double iy1 = max(a.top,    b.top);
+    final double ix2 = min(a.right,  b.right);
+    final double iy2 = min(a.bottom, b.bottom);
+    final double inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1);
     return inter / (a.width * a.height + b.width * b.height - inter + 1e-6);
   }
+}
+
+/// Run in separate isolate so UI thread stays smooth
+Float32List _buildInputBuffer(img.Image padded) {
+  const int inputSize = 640;
+  final buf = Float32List(inputSize * inputSize * 3);
+  int idx = 0;
+  for (int y = 0; y < inputSize; y++) {
+    for (int x = 0; x < inputSize; x++) {
+      final p = padded.getPixel(x, y);
+      buf[idx++] = p.r.toDouble() / 255.0;
+      buf[idx++] = p.g.toDouble() / 255.0;
+      buf[idx++] = p.b.toDouble() / 255.0;
+    }
+  }
+  return buf;
 }
 
 class DetectionCandidate {
