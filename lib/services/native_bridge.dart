@@ -19,6 +19,9 @@ typedef _LumDart = double Function(Pointer<Uint8>, int, int);
 typedef _MeasureC    = Pointer<Utf8> Function(Pointer<Uint8>, Int32, Int32, Double, Pointer<Utf8>);
 typedef _MeasureDart = Pointer<Utf8> Function(Pointer<Uint8>, int, int, double, Pointer<Utf8>);
 
+typedef _MeasureYoloC = Pointer<Utf8> Function(Pointer<Uint8>, Int32, Int32, Pointer<Uint8>, Pointer<Int32>, Int32, Double, Pointer<Utf8>);
+typedef _MeasureYoloDart = Pointer<Utf8> Function(Pointer<Uint8>, int, int, Pointer<Uint8>, Pointer<Int32>, int, double, Pointer<Utf8>);
+
 // ── NativeBridge ─────────────────────────────────────────────────────────────
 
 class NativeBridge {
@@ -32,6 +35,7 @@ class NativeBridge {
   late final _BlurScoreDart   _blurScore;
   late final _LumDart         _luminance;
   late final _MeasureDart     _measure;
+  late final _MeasureYoloDart _measureYolo;
 
   NativeBridge._internal() {
     if (!Platform.isAndroid) {
@@ -42,6 +46,7 @@ class NativeBridge {
     _blurScore  = _lib.lookupFunction<_BlurScoreC, _BlurScoreDart>('computeBlurScore');
     _luminance  = _lib.lookupFunction<_LumC,       _LumDart>('computeMeanLuminance');
     _measure    = _lib.lookupFunction<_MeasureC,   _MeasureDart>('measureCardamoms');
+    _measureYolo= _lib.lookupFunction<_MeasureYoloC, _MeasureYoloDart>('measureFromDetections');
   }
 
   /// Returns OpenCV version string (connectivity test).
@@ -89,6 +94,45 @@ class NativeBridge {
       return _parseResult(raw, imagePath, outPath);
     } finally {
       malloc.free(ptr);
+      malloc.free(outPathPtr);
+    }
+  }
+
+  /// Full measurement pipeline using YOLO masks.
+  /// Accepts pre-loaded RGBA pixels to avoid re-reading a temp file.
+  Future<MeasurementSession> measureFromYolo({
+    required String imagePath,
+    required Uint8List labelMask,
+    required List<int> classIds,
+    required int numDetections,
+    required Uint8List rgbaPixels,
+    required int imageWidth,
+    required int imageHeight,
+    double coinDiameterMm = 27.0,
+    String? outPath,
+  }) async {
+    final ptrImage = _toNativeUint8(rgbaPixels);
+    final ptrLabel = _toNativeUint8(labelMask);
+
+    // Convert class IDs list to native Int32 array
+    final ptrClass = malloc.allocate<Int32>(classIds.length * 4);
+    for (int i = 0; i < classIds.length; i++) {
+      ptrClass[i] = classIds[i];
+    }
+
+    final outPathPtr = (outPath ?? '').toNativeUtf8();
+
+    try {
+      final resultPtr = _measureYolo(
+          ptrImage, imageWidth, imageHeight,
+          ptrLabel, ptrClass, numDetections,
+          coinDiameterMm, outPathPtr);
+      final raw = resultPtr.toDartString();
+      return _parseResult(raw, imagePath, outPath);
+    } finally {
+      malloc.free(ptrImage);
+      malloc.free(ptrLabel);
+      malloc.free(ptrClass);
       malloc.free(outPathPtr);
     }
   }

@@ -530,4 +530,157 @@ measureCardamoms(const uint8_t *rgba, int width, int height,
   }
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// 5. YOLO-BASED MEASUREMENT PIPELINE
+// ──────────────────────────────────────────────────────────────────────────────
+__attribute__((visibility("default"))) __attribute__((used)) const char *
+measureFromDetections(const uint8_t *rgba, int width, int height,
+                      const uint8_t *labelMask, const int32_t *classIds,
+                      int numDetections, double coinDiameterMm,
+                      const char *outPath) {
+  static std::string result;
+  try {
+    cv::Mat src(height, width, CV_8UC4, const_cast<uint8_t *>(rgba));
+    cv::Mat bgr;
+    cv::cvtColor(src, bgr, cv::COLOR_RGBA2BGR);
+    cv::Mat canvas = bgr.clone();
+    cv::Mat labels(height, width, CV_8UC1, const_cast<uint8_t *>(labelMask));
+
+    LOGI("YOLO Pipeline start: %dx%d, numDetections=%d", width, height, numDetections);
+
+    double scaleMmPerPx = 0.0;
+    double coinRadiusPx = 0.0;
+
+    // First pass: find the coin to establish scale
+    for (int i = 1; i <= numDetections; i++) {
+      if (classIds[i] == 1) { // 1 = Coin
+        cv::Mat singleMask = (labels == i);
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(singleMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (!contours.empty()) {
+          // get largest contour
+          auto largest = std::max_element(contours.begin(), contours.end(),
+            [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b){
+              return cv::contourArea(a) < cv::contourArea(b);
+            });
+            
+          cv::Point2f center;
+          float radius;
+          cv::minEnclosingCircle(*largest, center, radius);
+          coinRadiusPx = radius;
+          scaleMmPerPx = coinDiameterMm / (radius * 2.0);
+
+          cv::circle(canvas, center, (int)radius, cv::Scalar(0, 255, 0), 3);
+          char lbl[64];
+          snprintf(lbl, sizeof(lbl), "Coin %.1fmm", coinDiameterMm);
+          cv::putText(canvas, lbl, cv::Point(center.x - 40, center.y - radius - 10),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
+          LOGI("Found Coin mask %d: r=%.1f px, scale=%.5f", i, radius, scaleMmPerPx);
+        }
+      }
+    }
+
+    if (scaleMmPerPx == 0.0) {
+      LOGE("No coin found in YOLO detections. Using fallback scale.");
+      scaleMmPerPx = 100.0 / width;
+    }
+
+    std::vector<double> feretDiameters;
+    std::vector<double> widthsMm;
+    std::vector<double> heightsMm;
+
+    // Second pass: measure cardamoms
+    for (int i = 1; i <= numDetections; i++) {
+      if (classIds[i] == 0) { // 0 = Cardamom
+        cv::Mat singleMask = (labels == i);
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(singleMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        
+        if (contours.empty()) continue;
+
+        auto largest = std::max_element(contours.begin(), contours.end(),
+            [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b){
+              return cv::contourArea(a) < cv::contourArea(b);
+            });
+
+        if (largest->size() < 5) continue;
+
+        cv::RotatedRect ell = cv::fitEllipse(*largest);
+        double ellMinorPx = std::min(ell.size.width, ell.size.height);
+        double ellMajorPx = std::max(ell.size.width, ell.size.height);
+        
+        double wMm = ellMinorPx * scaleMmPerPx;
+        double hMm = ellMajorPx * scaleMmPerPx;
+        
+        feretDiameters.push_back(hMm);
+        widthsMm.push_back(wMm);
+        heightsMm.push_back(hMm);
+
+        cv::ellipse(canvas, ell, cv::Scalar(0, 255, 0), 2);
+        
+        // Grading logic: based on width
+        char grade = 'D';
+        if (wMm >= 7.5) grade = 'A';
+        else if (wMm >= 6.5) grade = 'B';
+        else if (wMm >= 5.5) grade = 'C';
+
+        char labelTxt[64];
+        snprintf(labelTxt, sizeof(labelTxt), "[%c] W:%.1f", grade, wMm);
+        cv::putText(canvas, labelTxt, cv::Point(ell.center.x - 30, ell.center.y + ellMajorPx*0.5 + 15),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 0, 255), 2);
+      }
+    }
+
+    if (outPath != nullptr && outPath[0] != '\0') {
+      double medianW = computeMedian(widthsMm);
+      double medianL = computeMedian(heightsMm);
+      char summaryTxt[160];
+      snprintf(summaryTxt, sizeof(summaryTxt),
+               "YOLO: %d pods | Med W:%.1f L:%.1f",
+               (int)feretDiameters.size(), medianW, medianL);
+      cv::rectangle(canvas, cv::Point(0, 0), cv::Point(width, 40), cv::Scalar(0, 0, 0), -1);
+      cv::putText(canvas, summaryTxt, cv::Point(10, 28),
+                  cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(0, 255, 255), 2);
+      cv::imwrite(outPath, canvas);
+    }
+
+    double medianDiam = computeMedian(feretDiameters);
+    double sum = 0, maxD = feretDiameters.empty() ? 0 : feretDiameters[0], minD = feretDiameters.empty() ? 0 : feretDiameters[0];
+    for (double d : feretDiameters) {
+      sum += d;
+      if (d > maxD) maxD = d;
+      if (d < minD) minD = d;
+    }
+    double mean = feretDiameters.empty() ? 0 : sum / feretDiameters.size();
+
+    auto joinDoubles = [](const std::vector<double> &v) -> std::string {
+      std::string s;
+      for (size_t k = 0; k < v.size(); k++) {
+        if (k) s += ",";
+        char b[32];
+        snprintf(b, sizeof(b), "%.2f", v[k]);
+        s += b;
+      }
+      return s;
+    };
+
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "coin_radius_px=%.2f;scale_mm_per_px=%.5f;count=%d;"
+             "mean=%.2f;max=%.2f;min=%.2f;median=%.2f;",
+             coinRadiusPx, scaleMmPerPx, (int)feretDiameters.size(),
+             mean, maxD, minD, medianDiam);
+
+    result = std::string(buf) + "diameters=" + joinDoubles(feretDiameters) +
+             ";" + "widths=" + joinDoubles(widthsMm) + ";" +
+             "heights=" + joinDoubles(heightsMm);
+
+    return result.c_str();
+  } catch (const std::exception &e) {
+    LOGE("YOLO Exception: %s", e.what());
+    result = std::string("error=") + e.what();
+    return result.c_str();
+  }
+}
+
 } // extern "C"

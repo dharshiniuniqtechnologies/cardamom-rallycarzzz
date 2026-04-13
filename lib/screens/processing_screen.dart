@@ -1,8 +1,12 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:image/image.dart' as img;
 import '../models/measurement_model.dart';
 import '../services/native_bridge.dart';
 import '../services/database_service.dart';
+import '../services/yolo_service.dart';
 import 'result_screen.dart';
 
 class ProcessingScreen extends StatefulWidget {
@@ -12,7 +16,7 @@ class ProcessingScreen extends StatefulWidget {
   const ProcessingScreen({
     super.key,
     required this.imagePath,
-    this.coinDiameterMm = 23.0,
+    this.coinDiameterMm = 27.0, // Indian ₹10 coin = 27mm
   });
 
   @override
@@ -24,15 +28,14 @@ class _ProcessingScreenState extends State<ProcessingScreen>
   late AnimationController _animCtrl;
   late Animation<double> _pulse;
 
-  // Pipeline stages
   final List<_Stage> _stages = [
-    _Stage('Checking Image Quality', Icons.blur_linear),
-    _Stage('Validating Lighting',    Icons.wb_sunny_outlined),
-    _Stage('Detecting Scale Coin',   Icons.radio_button_unchecked),
-    _Stage('Correcting Perspective', Icons.crop_free),
-    _Stage('Segmenting Pods',        Icons.scatter_plot_outlined),
-    _Stage('Measuring Diameters',    Icons.straighten),
-    _Stage('Saving Results',         Icons.save_outlined),
+    _Stage('Copying Image to Cache',    Icons.download_outlined),
+    _Stage('Running YOLO AI Model',     Icons.auto_awesome),
+    _Stage('Validating Coin',           Icons.radio_button_unchecked),
+    _Stage('Segmenting Cardamom Pods',  Icons.scatter_plot_outlined),
+    _Stage('Measuring Exact Diameters', Icons.straighten),
+    _Stage('Grading Quality',           Icons.grade_outlined),
+    _Stage('Saving Results',            Icons.save_outlined),
   ];
   int _currentStage = 0;
   String? _errorMessage;
@@ -58,47 +61,112 @@ class _ProcessingScreenState extends State<ProcessingScreen>
     if (mounted) setState(() => _currentStage = stage);
   }
 
+  /// Copies any image to the app's permanent Documents folder for stable access.
+  Future<String> _ensureCachedImage(String sourcePath) async {
+    final docsDir = await getApplicationDocumentsDirectory();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final dest = File('${docsDir.path}/cardamom_$ts.jpg');
+
+    final sourceFile = File(sourcePath);
+    if (await sourceFile.exists()) {
+      await sourceFile.copy(dest.path);
+    } else {
+      throw Exception(
+          'Source image not found.\nPlease re-capture or re-select the image.');
+    }
+    return dest.path;
+  }
+
   Future<void> _runPipeline() async {
     try {
       final bridge = NativeBridge();
 
-      // Stage 0: Blur check
+      // ── Stage 0: Copy image to stable cache path ────────────────────────────
       _advanceTo(0);
-      final blur = await bridge.computeBlurScore(widget.imagePath);
-      if (blur < 80) {
-        _showWarning('Image may be blurry (score: ${blur.toStringAsFixed(0)}).\nProceed with caution.');
-      }
+      final safeImagePath = await _ensureCachedImage(widget.imagePath);
 
-      // Stage 1: Lighting
+      // ── Stage 1: Run YOLO model ─────────────────────────────────────────────
+      // Decode image once here — we reuse pixels everywhere to avoid re-read errors
       _advanceTo(1);
-      final lum = await bridge.computeLuminance(widget.imagePath);
-      if (lum < 55 || lum > 225) {
-        _showWarning('Lighting may be poor (luminance: ${lum.toStringAsFixed(0)}).');
+      final imageBytes = await File(safeImagePath).readAsBytes();
+      final decodedImage = img.decodeImage(imageBytes);
+      if (decodedImage == null) throw Exception('Failed to decode image.');
+      final int w = decodedImage.width;
+      final int h = decodedImage.height;
+      // Extract RGBA bytes ONCE — passed directly to C++ later
+      final Uint8List rgbaPixels = decodedImage.getBytes(order: img.ChannelOrder.rgba);
+
+      final docsDir2 = await getApplicationDocumentsDirectory();
+      final ts2 = DateTime.now().millisecondsSinceEpoch;
+      final outPath = '${docsDir2.path}/annotated_$ts2.jpg';
+
+      final yolo = YoloService();
+      final detections = await yolo.detect(safeImagePath);
+
+      // ── Stage 2: Validate exactly ONE coin ─────────────────────────────────
+      _advanceTo(2);
+      final coins = detections.where((d) => d.classId == 1).toList();
+      final pods  = detections.where((d) => d.classId == 0).toList();
+
+      if (coins.isEmpty) {
+        throw Exception(
+            '❌ No reference coin detected!\n\nPlease place ONE coin in the image and try again.');
+      }
+      if (coins.length > 1) {
+        throw Exception(
+            '⚠️ ${coins.length} coins detected!\n\nPlease use exactly ONE reference coin.');
+      }
+      if (pods.isEmpty) {
+        throw Exception(
+            '❌ No cardamom pods detected!\n\nMake sure pods are visible and well-lit.');
       }
 
-      // Stages 2-5: Main measurement pipeline (runs C++ in isolate-like fashion)
-      _advanceTo(2);
-      await Future.delayed(const Duration(milliseconds: 200)); // let UI update
-
+      // ── Stage 3: Build combined label mask ─────────────────────────────────
       _advanceTo(3);
-      final extIdx = widget.imagePath.lastIndexOf('.');
-      final outPath = extIdx != -1 
-          ? '${widget.imagePath.substring(0, extIdx)}_annotated.jpg'
-          : '${widget.imagePath}_annotated.jpg';
-          
-      final session = await bridge.measureCardamoms(
-        imagePath: widget.imagePath,
+      // Note: decodedImage, w, h, rgbaPixels already loaded in Stage 1
+
+      // Label mask: 0 = background, 1..N = object index (same as classIds list)
+      final Uint8List labelMask = Uint8List(w * h);
+      final List<int> classIds  = [0]; // index 0 = background
+
+      // Add coin first (always index 1)
+      classIds.add(1); // Coin class
+      final Uint8List coinMask = coins[0].mask;
+      for (int p = 0; p < w * h; p++) {
+        if (coinMask[p] == 255) labelMask[p] = 1;
+      }
+
+      // Then add each pod
+      for (int i = 0; i < pods.length; i++) {
+        classIds.add(0); // Cardamom class
+        final Uint8List podMask = pods[i].mask;
+        final int labelIdx = i + 2; // offset by 2 (bg=0, coin=1)
+        for (int p = 0; p < w * h; p++) {
+          if (podMask[p] == 255) labelMask[p] = labelIdx;
+        }
+      }
+
+      final int numDetections = coins.length + pods.length;
+
+      // ── Stage 4: OpenCV measurement from YOLO masks ─────────────────────────
+      _advanceTo(4);
+      final session = await bridge.measureFromYolo(
+        imagePath: safeImagePath,
+        labelMask: labelMask,
+        classIds: classIds,
+        numDetections: numDetections,
+        rgbaPixels: rgbaPixels,
+        imageWidth: w,
+        imageHeight: h,
         coinDiameterMm: widget.coinDiameterMm,
         outPath: outPath,
       );
 
-      // Fake visual progress through remaining stages
-      for (int s = 4; s <= 5; s++) {
-        _advanceTo(s);
-        await Future.delayed(const Duration(milliseconds: 150));
-      }
+      // ── Stage 5: Grade quality (already in C++, just advance UI) ───────────
+      _advanceTo(5);
+      await Future.delayed(const Duration(milliseconds: 200));
 
-      // Stage 6: Save to DB
+      // ── Stage 6: Save to DB ─────────────────────────────────────────────────
       _advanceTo(6);
       final db = DatabaseService();
       final id = await db.insertSession(session);
@@ -115,25 +183,16 @@ class _ProcessingScreenState extends State<ProcessingScreen>
       if (mounted) {
         Navigator.pushReplacement(
           context,
-          MaterialPageRoute(
-              builder: (_) => ResultScreen(session: savedSession)),
+          MaterialPageRoute(builder: (_) => ResultScreen(session: savedSession)),
         );
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _errorMessage = e.toString().replaceFirst('Exception: ', ''));
+        setState(() =>
+            _errorMessage = e.toString().replaceFirst('Exception: ', ''));
         _animCtrl.stop();
       }
     }
-  }
-
-  void _showWarning(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(msg),
-      backgroundColor: Colors.orange[800],
-      duration: const Duration(seconds: 3),
-    ));
   }
 
   @override
@@ -147,7 +206,6 @@ class _ProcessingScreenState extends State<ProcessingScreen>
           padding: const EdgeInsets.all(24),
           child: Column(
             children: [
-              // ── Header ────────────────────────────────────────────────────
               const SizedBox(height: 24),
               const Text('Processing',
                   style: TextStyle(
@@ -156,17 +214,14 @@ class _ProcessingScreenState extends State<ProcessingScreen>
                       fontWeight: FontWeight.bold)),
               const SizedBox(height: 4),
               Text(
-                _errorMessage == null ? 'Please wait…' : 'An error occurred',
+                _errorMessage == null ? 'AI Analysis in progress…' : 'An error occurred',
                 style: TextStyle(
                     color: _errorMessage == null
                         ? Colors.white54
                         : Colors.redAccent,
                     fontSize: 14),
               ),
-
               const SizedBox(height: 32),
-
-              // ── Image thumbnail ───────────────────────────────────────────
               ClipRRect(
                 borderRadius: BorderRadius.circular(16),
                 child: Image.file(
@@ -174,30 +229,30 @@ class _ProcessingScreenState extends State<ProcessingScreen>
                   height: 180,
                   width: double.infinity,
                   fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Container(
+                    height: 180,
+                    color: Colors.white12,
+                    child: const Icon(Icons.image_not_supported,
+                        color: Colors.white38, size: 48),
+                  ),
                 ),
               ),
-
               const SizedBox(height: 32),
-
-              // ── Stage list ────────────────────────────────────────────────
               Expanded(
                 child: ListView.separated(
                   itemCount: _stages.length,
-                  separatorBuilder: (_, s) => const SizedBox(height: 4),
+                  separatorBuilder: (_, __) => const SizedBox(height: 4),
                   itemBuilder: (_, i) {
-                    final stage = _stages[i];
+                    final stage   = _stages[i];
                     final done    = i < _currentStage;
                     final active  = i == _currentStage && _errorMessage == null;
                     final pending = i > _currentStage;
-
-                    final Color textColor = pending ? Colors.white38 : Colors.white;
 
                     return AnimatedOpacity(
                       duration: const Duration(milliseconds: 300),
                       opacity: pending ? 0.4 : 1.0,
                       child: Row(
                         children: [
-                          // Status icon
                           SizedBox(
                             width: 32,
                             child: done
@@ -214,15 +269,18 @@ class _ProcessingScreenState extends State<ProcessingScreen>
                                         color: Colors.white24, size: 22),
                           ),
                           const SizedBox(width: 12),
-                          Text(stage.label,
-                              style: TextStyle(
-                                  color: textColor,
-                                  fontSize: 14,
-                                  fontWeight: active
-                                      ? FontWeight.bold
-                                      : FontWeight.normal)),
-                          if (active) ...[
-                            const Spacer(),
+                          Expanded(
+                            child: Text(stage.label,
+                                style: TextStyle(
+                                    color: pending
+                                        ? Colors.white38
+                                        : Colors.white,
+                                    fontSize: 14,
+                                    fontWeight: active
+                                        ? FontWeight.bold
+                                        : FontWeight.normal)),
+                          ),
+                          if (active)
                             SizedBox(
                               width: 16,
                               height: 16,
@@ -230,21 +288,25 @@ class _ProcessingScreenState extends State<ProcessingScreen>
                                   strokeWidth: 2,
                                   color: colorScheme.primary),
                             ),
-                          ]
                         ],
                       ),
                     );
                   },
                 ),
               ),
-
-              // ── Error retry button ────────────────────────────────────────
               if (_errorMessage != null) ...[
                 const SizedBox(height: 16),
-                Text(
-                  _errorMessage!,
-                  style: const TextStyle(color: Colors.red, fontSize: 12),
-                  textAlign: TextAlign.center,
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                      color: Colors.red.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.red.withOpacity(0.4))),
+                  child: Text(
+                    _errorMessage!,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+                    textAlign: TextAlign.center,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 ElevatedButton.icon(
